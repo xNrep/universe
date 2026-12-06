@@ -1,0 +1,128 @@
+name: Migrate Render PostgreSQL to Supabase
+
+on:
+  workflow_dispatch:
+    inputs:
+      confirmation:
+        description: Type MIGRATE_UNIVERSE_TO_SUPABASE to confirm the one-time data import
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: universe-database-migration
+  cancel-in-progress: false
+
+jobs:
+  migrate:
+    if: ${{ inputs.confirmation == 'MIGRATE_UNIVERSE_TO_SUPABASE' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Export Render and import into Supabase
+        env:
+          SOURCE_DATABASE_URL: ${{ secrets.SOURCE_DATABASE_URL }}
+          TARGET_DATABASE_URL: ${{ secrets.TARGET_DATABASE_URL }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${SOURCE_DATABASE_URL:-}" || -z "${TARGET_DATABASE_URL:-}" ]]; then
+            echo "Missing SOURCE_DATABASE_URL or TARGET_DATABASE_URL repository secret."
+            exit 1
+          fi
+
+          docker run --rm \
+            -e SOURCE_DATABASE_URL \
+            -e TARGET_DATABASE_URL \
+            -e PGSSLMODE=require \
+            postgres:18 \
+            bash -euo pipefail -c '
+              tables=(
+                users sessions documents levels worlds assets
+                entitlements credit_ledger audit_logs
+              )
+
+              count_sql="
+                SELECT COALESCE(SUM(n), 0) FROM (
+                  SELECT count(*) AS n FROM public.users
+                  UNION ALL SELECT count(*) FROM public.sessions
+                  UNION ALL SELECT count(*) FROM public.documents
+                  UNION ALL SELECT count(*) FROM public.levels
+                  UNION ALL SELECT count(*) FROM public.worlds
+                  UNION ALL SELECT count(*) FROM public.assets
+                  UNION ALL SELECT count(*) FROM public.entitlements
+                  UNION ALL SELECT count(*) FROM public.credit_ledger
+                  UNION ALL SELECT count(*) FROM public.audit_logs
+                ) AS counts;
+              "
+
+              echo "Checking source database..."
+              source_total=$(psql "$SOURCE_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "$count_sql")
+              if [[ "$source_total" -eq 0 ]]; then
+                echo "The Render source database has no rows in the nine Universe tables. Aborting."
+                exit 1
+              fi
+              echo "Rows found in Render (all nine tables): $source_total"
+
+              echo "Checking that the Supabase destination is empty..."
+              target_total=$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "$count_sql")
+              if [[ "$target_total" -ne 0 ]]; then
+                echo "Supabase already contains $target_total rows in the nine Universe tables. Aborting to avoid duplicates or overwrites."
+                exit 1
+              fi
+
+              dump_file=$(mktemp /tmp/universe-data.XXXXXX.dump)
+              trap "rm -f \"$dump_file\"" EXIT
+
+              echo "Exporting the nine Universe tables from Render..."
+              pg_dump \
+                --format=custom \
+                --data-only \
+                --no-owner \
+                --no-acl \
+                --table=public.users \
+                --table=public.sessions \
+                --table=public.documents \
+                --table=public.levels \
+                --table=public.worlds \
+                --table=public.assets \
+                --table=public.entitlements \
+                --table=public.credit_ledger \
+                --table=public.audit_logs \
+                --file="$dump_file" \
+                "$SOURCE_DATABASE_URL"
+
+              echo "Importing data into Supabase (single transaction)..."
+              pg_restore \
+                --data-only \
+                --no-owner \
+                --no-acl \
+                --exit-on-error \
+                --single-transaction \
+                --dbname="$TARGET_DATABASE_URL" \
+                "$dump_file"
+
+              echo "Verifying imported rows..."
+              imported_total=$(psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -Atqc "$count_sql")
+              if [[ "$imported_total" -ne "$source_total" ]]; then
+                echo "Row-count mismatch: Render=$source_total, Supabase=$imported_total"
+                exit 1
+              fi
+
+              echo "Migration verified: Render=$source_total, Supabase=$imported_total rows."
+              echo "Per-table row counts in Supabase:"
+              psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -P pager=off -c "
+                SELECT ''users'' AS table_name, count(*) FROM public.users
+                UNION ALL SELECT ''sessions'', count(*) FROM public.sessions
+                UNION ALL SELECT ''documents'', count(*) FROM public.documents
+                UNION ALL SELECT ''levels'', count(*) FROM public.levels
+                UNION ALL SELECT ''worlds'', count(*) FROM public.worlds
+                UNION ALL SELECT ''assets'', count(*) FROM public.assets
+                UNION ALL SELECT ''entitlements'', count(*) FROM public.entitlements
+                UNION ALL SELECT ''credit_ledger'', count(*) FROM public.credit_ledger
+                UNION ALL SELECT ''audit_logs'', count(*) FROM public.audit_logs;
+              "
+            '
