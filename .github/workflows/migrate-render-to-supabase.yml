@@ -17,10 +17,20 @@ concurrency:
 
 jobs:
   migrate:
-    if: ${{ inputs.confirmation == 'MIGRATE_UNIVERSE_TO_SUPABASE' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
+      - name: Validate confirmation
+        env:
+          CONFIRMATION: ${{ inputs.confirmation }}
+        shell: bash
+        run: |
+          if [[ "${CONFIRMATION:-}" != "MIGRATE_UNIVERSE_TO_SUPABASE" ]]; then
+            echo "Confirmation did not match. Enter exactly: MIGRATE_UNIVERSE_TO_SUPABASE"
+            exit 1
+          fi
+          echo "Confirmation accepted."
+
       - name: Export Render and import into Supabase
         env:
           SOURCE_DATABASE_URL: ${{ secrets.SOURCE_DATABASE_URL }}
@@ -40,11 +50,6 @@ jobs:
             -e PGSSLMODE=require \
             postgres:18 \
             bash -euo pipefail -c '
-              tables=(
-                users sessions documents levels worlds assets
-                entitlements credit_ledger audit_logs
-              )
-
               count_sql="
                 SELECT COALESCE(SUM(n), 0) FROM (
                   SELECT count(*) AS n FROM public.users
@@ -115,14 +120,14 @@ jobs:
               echo "Migration verified: Render=$source_total, Supabase=$imported_total rows."
               echo "Per-table row counts in Supabase:"
               psql "$TARGET_DATABASE_URL" -v ON_ERROR_STOP=1 -P pager=off -c "
-                SELECT ''users'' AS table_name, count(*) FROM public.users
-                UNION ALL SELECT ''sessions'', count(*) FROM public.sessions
-                UNION ALL SELECT ''documents'', count(*) FROM public.documents
-                UNION ALL SELECT ''levels'', count(*) FROM public.levels
-                UNION ALL SELECT ''worlds'', count(*) FROM public.worlds
-                UNION ALL SELECT ''assets'', count(*) FROM public.assets
-                UNION ALL SELECT ''entitlements'', count(*) FROM public.entitlements
-                UNION ALL SELECT ''credit_ledger'', count(*) FROM public.credit_ledger
-                UNION ALL SELECT ''audit_logs'', count(*) FROM public.audit_logs;
+                SELECT $$users$$ AS table_name, count(*) FROM public.users
+                UNION ALL SELECT $$sessions$$, count(*) FROM public.sessions
+                UNION ALL SELECT $$documents$$, count(*) FROM public.documents
+                UNION ALL SELECT $$levels$$, count(*) FROM public.levels
+                UNION ALL SELECT $$worlds$$, count(*) FROM public.worlds
+                UNION ALL SELECT $$assets$$, count(*) FROM public.assets
+                UNION ALL SELECT $$entitlements$$, count(*) FROM public.entitlements
+                UNION ALL SELECT $$credit_ledger$$, count(*) FROM public.credit_ledger
+                UNION ALL SELECT $$audit_logs$$, count(*) FROM public.audit_logs;
               "
             '
